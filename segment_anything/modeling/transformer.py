@@ -9,7 +9,7 @@ import torch
 from torch import Tensor, nn
 import numpy as np
 import math
-from typing import Tuple, Type
+from typing import Optional, Tuple, Type
 from torch.distributions.normal import Normal
 from .common import MLPBlock,MLPBlock_MoE,MLPBlock_token
 from collections import defaultdict
@@ -108,7 +108,8 @@ class TwoWayTransformer(nn.Module):
         point_embedding: Tensor,
         inter: bool,
         test_mode,
-    ) -> Tuple[Tensor, Tensor]:
+        return_token_scores: bool = False,
+    ) -> Tuple[Optional[Tensor], ...]:
 
 
         bs, c, h, w = image_embedding.shape
@@ -120,15 +121,18 @@ class TwoWayTransformer(nn.Module):
         keys = image_embedding
 
 
+        score_options = {"return_token_scores": True} if return_token_scores else {}
         for layer in self.layers:
-            queries, keys,loss,moe_idx = layer(
+            layer_outputs = layer(
                 queries=queries,
                 keys=keys,
                 query_pe=point_embedding,
                 key_pe=image_pe,
                 inter=inter,
-                test_mode=test_mode
+                test_mode=test_mode,
+                **score_options,
             )
+            queries, keys, loss, moe_idx = layer_outputs[:4]
 
 
         q = queries + point_embedding
@@ -137,7 +141,8 @@ class TwoWayTransformer(nn.Module):
         queries = queries + attn_out
         queries = self.norm_final_attn(queries)
 
-        return queries, keys,loss,moe_idx
+        outputs = (queries, keys, loss, moe_idx)
+        return (*outputs, layer_outputs[4]) if return_token_scores else outputs
 
 
 class TwoWayAttentionBlock(nn.Module):
@@ -292,8 +297,9 @@ class TwoWayAttentionBlock(nn.Module):
 
 
     def forward(
-        self, queries: Tensor, keys: Tensor, query_pe: Tensor, key_pe: Tensor,test_mode,inter=False,loss_coef=1e-1
-    ) -> Tuple[Tensor, Tensor]:
+        self, queries: Tensor, keys: Tensor, query_pe: Tensor, key_pe: Tensor, test_mode,
+        inter=False, loss_coef=1e-1, return_token_scores: bool = False,
+    ) -> Tuple[Optional[Tensor], ...]:
 
         if self.skip_first_layer_pe:
             queries = self.self_attn(q=queries, k=queries, v=queries)
@@ -327,6 +333,7 @@ class TwoWayAttentionBlock(nn.Module):
 
         loss_token=None
         max_token_idx=None
+        token_scores = None
         if inter==False:
             gates_token, load_token, logits_token, top_k_logits_token, top_k_indexs_token = self.noisy_top_k_gating_token(
                 queries_back, test_mode,)
@@ -334,12 +341,9 @@ class TwoWayAttentionBlock(nn.Module):
             self.last_hw = (32, 32)
 
 
-            token_scores = top_k_logits_token.squeeze(-1)
-            max_scores, max_token_idx = torch.max(token_scores, dim=1)
-            if self.k >1:
-                tok_max_scores, tok_argmax_k = torch.max(token_scores, dim=2)
-
-                _, max_token_idx = torch.max(tok_max_scores, dim=1)
+            # Each output token is scored by its highest logit across the MLP experts.
+            token_scores = top_k_logits_token[..., 0]
+            max_token_idx = token_scores.argmax(dim=1)
 
             importance_token = gates_token.sum(0)
 
@@ -377,7 +381,8 @@ class TwoWayAttentionBlock(nn.Module):
         keys = keys + attn_out
         keys = self.norm4(keys)
 
-        return queries, keys,loss_token,max_token_idx
+        outputs = (queries, keys, loss_token, max_token_idx)
+        return (*outputs, token_scores) if return_token_scores else outputs
 
 
 class Attention(nn.Module):

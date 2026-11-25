@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -34,14 +35,18 @@ class FixedCandidateDecoder(nn.Module):
         super().__init__()
         self.scale = nn.Parameter(torch.ones(()))
 
-    def predict_masks(self, image_embeddings, **kwargs):
+    def predict_masks(self, image_embeddings, return_token_scores=False, **kwargs):
         signal = image_embeddings[:, :1] * self.scale
         constant = torch.ones_like(signal)
         masks = torch.cat((signal, 2 * constant, 3 * constant, 4 * constant), dim=1)
         batch_size = signal.shape[0]
         iou = signal.new_tensor([0.99, 0.2, 0.3, 0.8]).expand(batch_size, -1)
         semantic = torch.arange(4, dtype=signal.dtype).view(1, 4, 1).expand(batch_size, 4, 512)
-        return masks, iou, semantic, signal.new_zeros(()), torch.full((batch_size,), 2)
+        predictions = (masks, iou, semantic, signal.new_zeros(()), torch.full((batch_size,), 2))
+        if return_token_scores:
+            scores = signal.new_tensor([2.0, -4.0, 3.0, -0.5]).expand(batch_size, -1)
+            return (*predictions, scores)
+        return predictions
 
 
 def make_model(mask_decoder=None, **kwargs):
@@ -168,6 +173,93 @@ class FusionModelTests(unittest.TestCase):
                 torch.testing.assert_close(expert_logits[:, :1], image)
                 expected_slice = expert_logits[:, 1:] if multimask else expert_logits[:, :1]
                 torch.testing.assert_close(legacy["candidate_masks"], expected_slice)
+
+    @torch.no_grad()
+    def test_token_dirichlet_uses_last_layer_raw_scores_in_mask_order(self):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(42)
+            decoder = MaskDecoder(
+                transformer_dim=768,
+                transformer=TwoWayTransformer(depth=2, embedding_dim=768, num_heads=8, mlp_dim=32),
+                iou_head_hidden_dim=16,
+            )
+            model = make_model(mask_decoder=decoder, token_fusion="dirichlet").eval()
+            image_embedding = torch.randn(2, 768, 2, 2)
+            intermediate = torch.randn(2, 2, 2, 768)
+        _, prompt, _ = example_inputs()
+        first_layer, last_layer = decoder.transformer.layers
+        first_layer.w_gate_token.zero_()
+        last_layer.w_gate_token.zero_()
+        # A token-dependent offset leaves every token's MLP expert and softmax unchanged.
+        last_layer.norm2.weight[0] = 0
+        last_layer.norm2.bias[0] = 1
+        last_layer.w_gate_token[0, 2] = 1
+        last_layer.w_gate_token[1, :] = 4
+
+        decoded = []
+        capture = decoder.register_forward_hook(lambda _module, _args, result: decoded.append(result[0]))
+        with capture, patch.object(
+            last_layer, "noisy_top_k_gating_token", wraps=last_layer.noisy_top_k_gating_token,
+        ) as gate:
+            outputs, _, routed_token = model.forward_decoder(image_embedding, prompt, intermediate, test_mode=True)
+
+        gate.assert_called_once()
+        routing_inputs = gate.call_args.args[0]
+        scores, mlp_experts = (routing_inputs @ last_layer.w_gate_token).max(dim=-1)
+        torch.testing.assert_close(mlp_experts, torch.full((2, 4), 2))
+        torch.testing.assert_close(routed_token, scores.argmax(dim=1))
+        self.assertTrue((routed_token != 2).any())
+        decoder_outputs, = decoded
+        torch.testing.assert_close(decoder_outputs["token_scores"], scores)
+
+        alpha = 1 + F.softplus(scores)
+        mask_probabilities = decoder_outputs["expert_logits"].sigmoid()
+        expected_probability = torch.einsum("be,behw->bhw", alpha, mask_probabilities)
+        expected_probability = expected_probability[:, None] / alpha.sum(dim=1)[:, None, None, None]
+        torch.testing.assert_close(outputs["low_res_masks"].sigmoid(), expected_probability)
+
+    @torch.no_grad()
+    def test_all_token_fusion_modes_match_separate_forwards(self):
+        model = make_model().eval()
+        image, prompt, _ = example_inputs()
+        default, default_loss, default_token = model(image, prompt)
+        with patch.object(model.mask_decoder, "predict_masks", wraps=model.mask_decoder.predict_masks) as predict:
+            outputs, loss, routed_token = model(image, prompt, return_token_fusion_modes=True)
+        predict.assert_called_once()
+
+        modes = ("router", "mean", "dirichlet")
+        self.assertEqual(set(outputs["token_fusion_masks"]), set(modes))
+        self.assertEqual(set(outputs["token_fusion_low_res_masks"]), set(modes))
+        torch.testing.assert_close(loss, default_loss)
+        torch.testing.assert_close(routed_token, default_token)
+        for key, value in default.items():
+            torch.testing.assert_close(outputs[key], value)
+
+        constants = torch.ones_like(image)
+        mask_probabilities = torch.cat((image, 2 * constants, 3 * constants, 4 * constants), dim=1).sigmoid()
+        torch.testing.assert_close(
+            outputs["token_fusion_low_res_masks"]["mean"].sigmoid(), mask_probabilities.mean(dim=1, keepdim=True),
+        )
+        for mode in modes:
+            with self.subTest(mode=mode):
+                single = make_model(token_fusion=mode).eval()
+                load_model_state(single, model.state_dict())
+                separate, _, _ = single(image, prompt)
+                torch.testing.assert_close(outputs["token_fusion_masks"][mode], separate["masks"])
+                torch.testing.assert_close(outputs["token_fusion_low_res_masks"][mode], separate["low_res_masks"])
+
+    def test_token_fusion_accepts_only_the_base_checkpoint(self):
+        legacy = make_model()
+        trained_checkpoint = make_model(dirichlet_fusion=True).state_dict()
+        for mode in ("mean", "dirichlet"):
+            with self.subTest(mode=mode):
+                model = make_model(token_fusion=mode)
+                self.assertIsNone(model.fusion_head)
+                self.assertEqual(model.state_dict().keys(), legacy.state_dict().keys())
+                self.assertEqual(dict(model.named_parameters()).keys(), dict(legacy.named_parameters()).keys())
+                load_model_state(model, legacy.state_dict())
+                with self.assertRaisesRegex(RuntimeError, "fusion_head"):
+                    load_model_state(model, trained_checkpoint)
 
     def test_only_fusion_head_learns_the_signal_in_expert_zero(self):
         with torch.random.fork_rng(devices=[]):

@@ -99,10 +99,12 @@ class MaskDecoder(nn.Module):
             if_prompt,
             test_mode,
             return_expert_logits: bool = False,
-    ) -> Tuple[Dict[str, torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Decode masks and optionally expose all expert logits before slicing."""
+            return_token_scores: bool = False,
+    ) -> Tuple[Dict[str, Optional[torch.Tensor]], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Decode masks and optionally expose unsliced expert logits and final router scores."""
 
-        expert_logits, iou_pred, semantic_pred,loss,moe_idx = self.predict_masks(
+        score_options = {"return_token_scores": True} if return_token_scores else {}
+        predictions = self.predict_masks(
             image_embeddings=image_embeddings,
             image_pe=image_pe,
             text_prompt_embeddings=text_prompt_embeddings,
@@ -111,8 +113,10 @@ class MaskDecoder(nn.Module):
             interm_embeddings=interm_embeddings,
             inter=inter,
             if_prompt= if_prompt,
-            test_mode=test_mode
+            test_mode=test_mode,
+            **score_options,
         )
+        expert_logits, iou_pred, semantic_pred, loss, moe_idx = predictions[:5]
 
 
         if multimask_output:
@@ -128,6 +132,8 @@ class MaskDecoder(nn.Module):
                    'candidate_masks': masks}
         if return_expert_logits:
             outputs['expert_logits'] = expert_logits
+        if return_token_scores:
+            outputs['token_scores'] = predictions[5]
         return outputs,loss,moe_idx
 
     def predict_masks(
@@ -141,7 +147,8 @@ class MaskDecoder(nn.Module):
             inter: bool,
             if_prompt,
             test_mode,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+            return_token_scores: bool = False,
+    ) -> Tuple[Optional[torch.Tensor], ...]:
 
 
         output_tokens = torch.cat(
@@ -169,7 +176,9 @@ class MaskDecoder(nn.Module):
         b, c, h, w = src.shape
 
 
-        hs, src,loss,moe_idx = self.transformer(src, pos_src, tokens,inter,test_mode)
+        score_options = {"return_token_scores": True} if return_token_scores else {}
+        transformer_outputs = self.transformer(src, pos_src, tokens, inter, test_mode, **score_options)
+        hs, src, loss, moe_idx = transformer_outputs[:4]
         iou_token_out = hs[:, 0, :]
         mask_tokens_out = hs[:, 1: (1 + self.num_mask_tokens), :]
         semantic_tokens_out = hs[:, (1 + self.num_mask_tokens):(num_tokens - sparse_dim - self.num_expert_tokens), :]
@@ -204,7 +213,8 @@ class MaskDecoder(nn.Module):
         iou_pred = self.iou_prediction_head(iou_token_out)
         semantic_pred = self.semantic_prediction_head(semantic_tokens_out)
 
-        return expert_masks, iou_pred, semantic_pred,loss,moe_idx
+        predictions = (expert_masks, iou_pred, semantic_pred, loss, moe_idx)
+        return (*predictions, transformer_outputs[4]) if return_token_scores else predictions
 
 class AttnPoolTokens(nn.Module):
 
