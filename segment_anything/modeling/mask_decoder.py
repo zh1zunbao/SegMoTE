@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from typing import List, Tuple, Type, Optional
+from typing import Dict, List, Tuple, Type, Optional
 
 from .common import LayerNorm2d
 class MaskDecoder(nn.Module):
@@ -98,10 +98,11 @@ class MaskDecoder(nn.Module):
             inter:bool,
             if_prompt,
             test_mode,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+            return_expert_logits: bool = False,
+    ) -> Tuple[Dict[str, torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Decode masks and optionally expose all expert logits before slicing."""
 
-
-        masks, iou_pred, semantic_pred,loss,moe_idx = self.predict_masks(
+        expert_logits, iou_pred, semantic_pred,loss,moe_idx = self.predict_masks(
             image_embeddings=image_embeddings,
             image_pe=image_pe,
             text_prompt_embeddings=text_prompt_embeddings,
@@ -119,12 +120,14 @@ class MaskDecoder(nn.Module):
         else:
             mask_slice = slice(0, 1)
 
-        masks_selected = masks[torch.arange(masks.size(0)), moe_idx, :, :]
-        masks = masks[:, mask_slice, :, :]
+        masks_selected = expert_logits[torch.arange(expert_logits.size(0)), moe_idx, :, :]
+        masks = expert_logits[:, mask_slice, :, :]
         iou_pred = iou_pred[:, mask_slice]
         semantic_pred = semantic_pred[:, mask_slice, :]
         outputs = {'low_res_masks': masks_selected, 'iou_pred': iou_pred, 'semantic_pred': semantic_pred,
                    'candidate_masks': masks}
+        if return_expert_logits:
+            outputs['expert_logits'] = expert_logits
         return outputs,loss,moe_idx
 
     def predict_masks(

@@ -155,6 +155,33 @@ python train.py \
 ```
 
 
+## Optional Dirichlet output fusion
+
+`train_fusion.py` freezes SegMoTE and trains a 114-parameter head on all four
+expert mask logits. It predicts background/foreground evidence and returns a
+segmentation plus uncertainty maps. This is an experimental variant; improved
+segmentation accuracy has not yet been established.
+
+Each dataset's `dataset.json` must contain separate, nonempty `training` and
+`validation` lists using the existing image/label format. Training needs only
+ground-truth masks, not pseudo labels. Neither split may overlap `test`/`testing`.
+
+```bash
+python train_fusion.py --data_dir dataset --dataset_list ISIC2016 \
+  --sam_checkpoint checkpoints/sam_b.pth --pretrain_path checkpoints/segmote.pth \
+  --prompt_mode bboxes --epochs 20 --device cuda
+
+python test.py --data_dir dataset --dataset_list ISIC2016 \
+  --pretrain_path work_dir/segmote_fusion/segmote_fusion_best.pth \
+  --dirichlet_fusion --prompt_mode bboxes --no_overlays --device cuda --gpu_ids 0
+```
+
+Use `--device cpu` for CPU execution. Training saves only the best validation
+checkpoint; `--resume PATH` continues from it with matching configuration.
+Evaluation requires trained fusion weights. Bounding boxes come from ground
+truth, so these runs measure prompted segmentation. Without
+`--dirichlet_fusion`, evaluation uses the original model path.
+
 ## Citation
 
 The BibTeX entry will be updated after the public paper record is available:

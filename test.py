@@ -14,7 +14,8 @@ import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel as DDP
 import datetime
 import logging
-from checkpoint_utils import upgrade_legacy_state_dict
+from checkpoint_utils import load_model_state, upgrade_legacy_state_dict
+from evidential import evidential_loss
 from model import SegMoTE
 from utils import FocalDice_MSELoss
 from torch.nn import CrossEntropyLoss
@@ -42,6 +43,8 @@ parser.add_argument('--sam_checkpoint', type=str, default=None)
 parser.add_argument('--pretrain_path', type=str, default='checkpoints/segmote_best.pth')
 parser.add_argument('--text_tokenizer_name', type=str, default='openai/clip-vit-base-patch32')
 parser.add_argument('--output_dir', type=str, default='outputs/eval')
+parser.add_argument('--no_overlays', action='store_true', help='Skip writing predicted and reference overlays.')
+parser.add_argument('--dirichlet_fusion', action='store_true', help='Evaluate a trained Dirichlet fusion checkpoint.')
 parser.add_argument('--device', type=str, default='cuda')
 parser.add_argument('--mask_num', type=int, default=None)
 parser.add_argument('--prompt_mode', type=str, default='bboxes')
@@ -54,14 +57,16 @@ parser.add_argument('--dist', action='store_true', help='distributed evaluation 
 parser.add_argument('-num_workers', type=int, default=1)
 
 args = parser.parse_args()
+if args.dirichlet_fusion and not os.path.isfile(args.pretrain_path):
+    parser.error(f'Dirichlet fusion checkpoint not found at {args.pretrain_path}')
 os.environ["CUDA_VISIBLE_DEVICES"] = ','.join([str(i) for i in args.gpu_ids])
 
 logger = logging.getLogger(__name__)
 LOG_OUT_DIR = join(args.work_dir, args.task_name)
 
-device = args.device
 MODEL_SAVE_PATH = join(args.work_dir, args.task_name)
-os.makedirs(MODEL_SAVE_PATH, exist_ok=True)
+if args.multi_gpu:
+    os.makedirs(MODEL_SAVE_PATH, exist_ok=True)
 
 
 COLOR_PALETTE = [
@@ -89,21 +94,23 @@ COLOR_PALETTE = [
 
 
 def build_model(args):
-    category_weights = 'dataloaders/categories_weight.pkl'
-    sam = sam_model_registry[args.model_type](args).to(device)
+    uses_text = args.prompt_mode == 'text'
+    category_weights = 'dataloaders/categories_weight.pkl' if uses_text else None
+    sam = sam_model_registry[args.model_type](args).to(args.device)
     segmote = SegMoTE(
         sam,
         test_mode=args.test_mode,
         category_weights=category_weights,
         text_tokenizer_name=args.text_tokenizer_name,
-    ).to(device)
+        dirichlet_fusion=args.dirichlet_fusion,
+        load_text_tokenizer=uses_text,
+    ).to(args.device)
     if args.multi_gpu:
         segmote = DDP(segmote, device_ids=[args.rank], output_device=args.rank)
     return segmote
 
 RESULT_SAVE_DIR = args.output_dir
 RESULT_SAVE_DIR_label = os.path.join(args.output_dir, "labels")
-os.makedirs(RESULT_SAVE_DIR, exist_ok=True)
 
 class BaseTester:
     def __init__(self, model, dataloaders, args):
@@ -111,7 +118,7 @@ class BaseTester:
         self.dataloaders = dataloaders
         self.args = args
         self.set_loss_fn()
-        if args.pretrain_path is not None:
+        if args.pretrain_path is not None or args.dirichlet_fusion:
             self.load_checkpoint(args.pretrain_path)
         else:
             self.start_epoch = 0
@@ -122,22 +129,37 @@ class BaseTester:
 
 
     def load_checkpoint(self, ckp_path):
-        last_ckpt = None
-        if os.path.exists(ckp_path):
-            if self.args.multi_gpu:
-                dist.barrier()
-                last_ckpt = torch.load(ckp_path, map_location=self.args.device)
-            else:
-                last_ckpt = torch.load(ckp_path, map_location=self.args.device)
-
-        if last_ckpt:
-            state_dict = upgrade_legacy_state_dict(last_ckpt['model_state_dict'])
-            target_model = self.model.module if self.args.multi_gpu else self.model
-            target_model.load_state_dict(state_dict, strict=False)
-            print(f"Loaded checkpoint from {ckp_path}")
-
-        else:
+        if not ckp_path or not os.path.isfile(ckp_path):
             raise FileNotFoundError(f"Checkpoint not found: {ckp_path}")
+        if self.args.multi_gpu:
+            dist.barrier()
+        # Legacy SegMoTE training checkpoints may contain an argparse.Namespace.
+        checkpoint = torch.load(ckp_path, map_location='cpu', weights_only=False)
+        state_dict = checkpoint.get('model_state_dict', checkpoint)
+        target_model = self.model.module if self.args.multi_gpu else self.model
+        has_fusion_weights = any(key.removeprefix('module.').startswith('fusion_head.') for key in state_dict)
+        if self.args.dirichlet_fusion:
+            if not has_fusion_weights:
+                raise ValueError(f'Dirichlet fusion weights missing from {ckp_path}')
+            config = checkpoint.get('config', {})
+            settings = ['model_type', 'image_size', 'prompt_mode']
+            if self.args.prompt_mode == 'text':
+                settings.append('text_tokenizer_name')
+            for key in settings:
+                if key in config and getattr(self.args, key) != config[key]:
+                    raise ValueError(f'Fusion checkpoint requires --{key} {config[key]!r}, '
+                                     f'got {getattr(self.args, key)!r}')
+            load_model_state(target_model, state_dict)
+        else:
+            if has_fusion_weights:
+                raise ValueError('Pass --dirichlet_fusion to evaluate the fusion checkpoint')
+            target_model.load_state_dict(upgrade_legacy_state_dict(state_dict), strict=False)
+        print(f"Loaded checkpoint from {ckp_path}")
+
+    def mask_loss(self, outputs, labels, routing_loss=0.0):
+        if self.args.dirichlet_fusion:
+            return evidential_loss(outputs['alpha'], labels > 0)
+        return self.seg_loss(outputs['masks'], labels.float(), outputs['iou_pred']) + 0.01 * routing_loss
 
 
     def get_iou_and_dice(self, pred, label):
@@ -166,7 +188,7 @@ class BaseTester:
                     test_mode=test_mode,
                 )
                 mask_preds, low_masks = outputs['masks'], outputs['low_res_masks']
-            loss = self.seg_loss(mask_preds, labels.float(), outputs['iou_pred'])
+            loss = self.mask_loss(outputs, labels)
         return loss, mask_preds
 
     def save_overlay_mask(
@@ -254,7 +276,9 @@ class BaseTester:
         os.makedirs(save_dir, exist_ok=True)
         cv2.imwrite(out_path, overlay_img)
 
+    @torch.no_grad()
     def test(self):
+        device = self.args.device
         self.model.eval()
         if self.args.multi_gpu:
             model = self.model.module
@@ -274,7 +298,7 @@ class BaseTester:
             gt_prompt = batch_input["gt_prompt"]
             image_root = batch_input["image_root"][0]
 
-            text_prompt = model.process_text_prompt(target_list)
+            text_prompt = model.process_text_prompt(target_list) if self.args.prompt_mode == 'text' else None
             image_embedding,interm_embeddings = model.image_forward(images)
 
             test_prompts = {}
@@ -303,7 +327,7 @@ class BaseTester:
                 )
 
                 mask_preds, low_masks = outputs['masks'], outputs['low_res_masks']
-                loss = self.seg_loss(mask_preds, labels_cls.float(), outputs['iou_pred'])+0.01*loss_moe
+                loss = self.mask_loss(outputs, labels_cls, loss_moe)
 
                 if self.args.inter_num > 1:
                     image_embedding = image_embedding.detach()
@@ -326,9 +350,11 @@ class BaseTester:
                 image_level_metrics['iou'].append(category_iou)
                 image_level_metrics['dice'].append(category_dice)
 
-                overlays_to_save.append((ori_preds, cls_idx, str(target_list[cls_idx])))
-                overlays_to_save_label.append((labels_cls, cls_idx, str(target_list[cls_idx])))
+                if not self.args.no_overlays:
+                    overlays_to_save.append((ori_preds, cls_idx, str(target_list[cls_idx])))
+                    overlays_to_save_label.append((labels_cls, cls_idx, str(target_list[cls_idx])))
 
+            if not self.args.no_overlays:
                 self.save_overlay_multi(
                     image_path=image_root,
                     overlays=overlays_to_save,
@@ -380,7 +406,7 @@ def device_config(args):
     try:
         if not args.multi_gpu:
             if args.device == 'cuda':
-                args.device = torch.device(f"cuda:{args.gpu_ids[0]}")
+                args.device = torch.device('cuda:0')
             else:
                 args.device = torch.device(args.device)
         else:

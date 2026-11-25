@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from dataloaders.data_utils import get_points_from_mask, get_bboxes_from_mask
+from evidential import DirichletFusionHead, dirichlet_log_odds, dirichlet_statistics
 from transformers import AutoTokenizer
 import pickle
 import re
@@ -18,6 +19,8 @@ class SegMoTE(nn.Module):
         category_weights=None,
         select_mask_num=None,
         text_tokenizer_name="openai/clip-vit-base-patch32",
+        dirichlet_fusion=False,
+        load_text_tokenizer=True,
         ):
         super().__init__()
 
@@ -27,7 +30,7 @@ class SegMoTE(nn.Module):
         self.prompt_encoder = sam.prompt_encoder
         self.text_model = sam.text_model
         self.text_out_dim = sam.text_out_dim
-        self.tokenizer = AutoTokenizer.from_pretrained(text_tokenizer_name)
+        self.tokenizer = AutoTokenizer.from_pretrained(text_tokenizer_name) if load_text_tokenizer else None
         self.test_mode = test_mode
         self.multimask_output = multimask_output
         self.category_weights = category_weights
@@ -43,12 +46,27 @@ class SegMoTE(nn.Module):
         if category_weights is not None:
             self.load_category_weights(category_weights)
 
+        self.fusion_head = None
+        if dirichlet_fusion:
+            self.requires_grad_(False)
+            self.fusion_head = DirichletFusionHead(self.mask_decoder.num_expert_tokens).to(self.device)
+            self.train(self.training)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.fusion_head is not None:
+            for module in self.children():
+                if module is not self.fusion_head:
+                    module.eval()
+        return self
+
     def image_forward(self, image):
         img_shape = image.shape
-        image_embedding,interm_embeddings = self.image_encoder(image)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and self.fusion_head is None):
+            image_embedding,interm_embeddings = self.image_encoder(image)
         assert len(image_embedding.shape) == 4, f'required shape is (B, C, H, W), but we get {image_embedding.shape}'
 
-        if self.test_mode:
+        if self.test_mode or (self.fusion_head is not None and self.select_mask_num is None):
             return_img_embed = image_embedding
             return_interm_embed = interm_embeddings[0].detach().clone()
         else:
@@ -75,25 +93,27 @@ class SegMoTE(nn.Module):
         else:
             points = (prompt["point_coords"], prompt["point_labels"])
 
-        sparse_embeddings, dense_embeddings = self.prompt_encoder(
-            points=points,
-            boxes=prompt.get("bboxes", None),
-            masks=prompt.get("mask_inputs", None),
-            text=prompt.get("text_inputs", None),
-        )
-
-        outputs,loss,moe_idx = self.mask_decoder(
-            image_embeddings=image_embedding,
-            image_pe=self.prompt_encoder.get_dense_pe(),
-            text_prompt_embeddings=prompt.get("text_inputs", None),
-            sparse_prompt_embeddings=sparse_embeddings,
-            dense_prompt_embeddings=dense_embeddings,
-            multimask_output=self.multimask_output,
-            interm_embeddings=interm_embeddings,
-            inter=inter,
-            if_prompt=if_prompt,
-            test_mode=test_mode,
-          )
+        fusion_options = {"return_expert_logits": True} if self.fusion_head is not None else {}
+        with torch.set_grad_enabled(torch.is_grad_enabled() and self.fusion_head is None):
+            sparse_embeddings, dense_embeddings = self.prompt_encoder(
+                points=points,
+                boxes=prompt.get("bboxes", None),
+                masks=prompt.get("mask_inputs", None),
+                text=prompt.get("text_inputs", None),
+            )
+            outputs, loss, moe_idx = self.mask_decoder(
+                image_embeddings=image_embedding,
+                image_pe=self.prompt_encoder.get_dense_pe(),
+                text_prompt_embeddings=prompt.get("text_inputs", None),
+                sparse_prompt_embeddings=sparse_embeddings,
+                dense_prompt_embeddings=dense_embeddings,
+                multimask_output=self.multimask_output,
+                interm_embeddings=interm_embeddings,
+                inter=inter,
+                if_prompt=if_prompt,
+                test_mode=True if self.fusion_head is not None else test_mode,
+                **fusion_options,
+            )
 
         if self.multimask_output:
             low_res_masks, iou_pred, semantic_pred = self.get_max_pred(outputs,inter)
@@ -103,13 +123,28 @@ class SegMoTE(nn.Module):
             low_res_masks, iou_pred, semantic_pred = outputs['low_res_masks'], outputs['iou_pred'], outputs[
                 'semantic_pred']
 
-        masks = F.interpolate(low_res_masks, size=self.image_size, mode='bilinear', align_corners=False)
+        fusion_outputs = {}
+        if self.fusion_head is not None:
+            low_res_alpha = self.fusion_head(outputs['expert_logits'])
+            alpha = 1.0 + F.interpolate(
+                low_res_alpha - 1.0, size=self.image_size, mode='bilinear', align_corners=False,
+            )
+            low_res_masks = dirichlet_log_odds(low_res_alpha)
+            masks, uncertainty, data_uncertainty = dirichlet_statistics(alpha)
+            fusion_outputs = {
+                'alpha': alpha,
+                'uncertainty': uncertainty,
+                'data_uncertainty': data_uncertainty,
+            }
+        else:
+            masks = F.interpolate(low_res_masks, size=self.image_size, mode='bilinear', align_corners=False)
 
         outputs = {
             'masks': masks.float(),
             'low_res_masks': low_res_masks,
             'iou_pred': iou_pred,
             'semantic_pred': semantic_pred,
+            **fusion_outputs,
         }
         return outputs,loss,moe_idx
 
@@ -197,6 +232,8 @@ class SegMoTE(nn.Module):
         return {'mask_inputs': low_res_masks_logist.to(self.device)}
 
     def text_tokenizer(self, text, tamplate='A segmentation area of a {}.'):
+        if self.tokenizer is None:
+            raise RuntimeError("Text prompts require load_text_tokenizer=True.")
         norm_text = []
         for t in text:
             t = self.categories_map[t][0]

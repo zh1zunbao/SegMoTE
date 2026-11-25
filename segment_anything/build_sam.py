@@ -149,7 +149,8 @@ def _build_sam(
     )
 
     if checkpoint is not None:
-        state_dict = torch.load(open(checkpoint, "rb"), map_location="cpu")
+        # Local legacy training checkpoints can include argparse.Namespace.
+        state_dict = torch.load(checkpoint, map_location="cpu", weights_only=False)
         if "model_state_dict" in state_dict:
             state_dict = state_dict["model_state_dict"]
         state_dict = upgrade_legacy_state_dict(state_dict)
