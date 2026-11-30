@@ -9,7 +9,7 @@ import torch
 from torch import Tensor, nn
 import numpy as np
 import math
-from typing import Optional, Tuple, Type
+from typing import Tuple, Type
 from torch.distributions.normal import Normal
 from .common import MLPBlock,MLPBlock_MoE,MLPBlock_token
 from collections import defaultdict
@@ -109,7 +109,7 @@ class TwoWayTransformer(nn.Module):
         inter: bool,
         test_mode,
         return_token_scores: bool = False,
-    ) -> Tuple[Optional[Tensor], ...]:
+    ) -> Tuple[Tensor, Tensor]:
 
 
         bs, c, h, w = image_embedding.shape
@@ -299,7 +299,7 @@ class TwoWayAttentionBlock(nn.Module):
     def forward(
         self, queries: Tensor, keys: Tensor, query_pe: Tensor, key_pe: Tensor, test_mode,
         inter=False, loss_coef=1e-1, return_token_scores: bool = False,
-    ) -> Tuple[Optional[Tensor], ...]:
+    ) -> Tuple[Tensor, Tensor]:
 
         if self.skip_first_layer_pe:
             queries = self.self_attn(q=queries, k=queries, v=queries)
@@ -333,7 +333,6 @@ class TwoWayAttentionBlock(nn.Module):
 
         loss_token=None
         max_token_idx=None
-        token_scores = None
         if inter==False:
             gates_token, load_token, logits_token, top_k_logits_token, top_k_indexs_token = self.noisy_top_k_gating_token(
                 queries_back, test_mode,)
@@ -341,9 +340,12 @@ class TwoWayAttentionBlock(nn.Module):
             self.last_hw = (32, 32)
 
 
-            # Each output token is scored by its highest logit across the MLP experts.
-            token_scores = top_k_logits_token[..., 0]
-            max_token_idx = token_scores.argmax(dim=1)
+            token_scores = top_k_logits_token.squeeze(-1)
+            max_scores, max_token_idx = torch.max(token_scores, dim=1)
+            if self.k >1:
+                tok_max_scores, tok_argmax_k = torch.max(token_scores, dim=2)
+
+                _, max_token_idx = torch.max(tok_max_scores, dim=1)
 
             importance_token = gates_token.sum(0)
 
@@ -382,7 +384,9 @@ class TwoWayAttentionBlock(nn.Module):
         keys = self.norm4(keys)
 
         outputs = (queries, keys, loss_token, max_token_idx)
-        return (*outputs, token_scores) if return_token_scores else outputs
+        if return_token_scores:
+            return (*outputs, None if inter else top_k_logits_token[..., 0])
+        return outputs
 
 
 class Attention(nn.Module):

@@ -100,8 +100,8 @@ class MaskDecoder(nn.Module):
             test_mode,
             return_expert_logits: bool = False,
             return_token_scores: bool = False,
-    ) -> Tuple[Dict[str, Optional[torch.Tensor]], Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Decode masks and optionally expose unsliced expert logits and final router scores."""
+    ) -> Tuple[Dict[str, torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Decode masks and optionally expose all expert logits before slicing."""
 
         score_options = {"return_token_scores": True} if return_token_scores else {}
         predictions = self.predict_masks(
@@ -148,7 +148,7 @@ class MaskDecoder(nn.Module):
             if_prompt,
             test_mode,
             return_token_scores: bool = False,
-    ) -> Tuple[Optional[torch.Tensor], ...]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
         output_tokens = torch.cat(

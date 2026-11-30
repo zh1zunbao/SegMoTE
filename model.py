@@ -10,9 +10,6 @@ import re
 import random
 
 
-TOKEN_FUSION_MODES = ("router", "mean", "dirichlet")
-
-
 class SegMoTE(nn.Module):
     def __init__(
         self,
@@ -27,11 +24,6 @@ class SegMoTE(nn.Module):
         token_fusion="router",
         ):
         super().__init__()
-
-        if token_fusion not in TOKEN_FUSION_MODES:
-            raise ValueError(f"token_fusion must be one of {TOKEN_FUSION_MODES}, got {token_fusion!r}")
-        if dirichlet_fusion and token_fusion != "router":
-            raise ValueError("Token fusion and the trained Dirichlet fusion head are mutually exclusive.")
 
         self.device = sam.device
         self.image_encoder = sam.image_encoder
@@ -97,28 +89,21 @@ class SegMoTE(nn.Module):
 
         return return_img_embed,return_interm_embed
 
-    def forward_decoder(
-        self, image_embedding, prompt, interm_embeddings, test_mode=False, inter=False, if_prompt=None,
-        *, return_token_fusion_modes=False,
-    ):
-        """Decode once and optionally return mask logits for all three token fusion modes."""
-        token_modes = TOKEN_FUSION_MODES if return_token_fusion_modes else (self.token_fusion,)
-        needs_token_scores = "dirichlet" in token_modes
-        uses_expert_probabilities = needs_token_scores or "mean" in token_modes
-        if return_token_fusion_modes and self.fusion_head is not None:
-            raise ValueError("Token fusion comparison requires a base SegMoTE model.")
-        if inter and needs_token_scores:
-            raise ValueError("Dirichlet token fusion requires router scores, which are unavailable with inter=True.")
-
+    def forward_decoder(self, image_embedding, prompt,interm_embeddings,test_mode=False,inter=False,if_prompt=None):
         if  prompt.get("point_coords", None) is None:
             points = None
         else:
             points = (prompt["point_coords"], prompt["point_labels"])
 
+        fuse_tokens = self.fusion_head is None and self.token_fusion in ("mean", "dirichlet")
+        use_router_scores = fuse_tokens and self.token_fusion == "dirichlet"
+        if use_router_scores and inter:
+            raise ValueError("Dirichlet token fusion requires router scores. Set inter=False.")
+
         fusion_options = {}
-        if self.fusion_head is not None or uses_expert_probabilities:
+        if self.fusion_head is not None or fuse_tokens:
             fusion_options["return_expert_logits"] = True
-        if needs_token_scores:
+        if use_router_scores:
             fusion_options["return_token_scores"] = True
         with torch.set_grad_enabled(torch.is_grad_enabled() and self.fusion_head is None):
             sparse_embeddings, dense_embeddings = self.prompt_encoder(
@@ -143,11 +128,11 @@ class SegMoTE(nn.Module):
 
         if self.multimask_output:
             low_res_masks, iou_pred, semantic_pred = self.get_max_pred(outputs,inter)
+
         else:
-            low_res_masks = outputs['candidate_masks'] if inter else outputs['low_res_masks']
-            if low_res_masks.ndim == 3:
-                low_res_masks = low_res_masks.unsqueeze(1)
-            iou_pred, semantic_pred = outputs['iou_pred'], outputs['semantic_pred']
+
+            low_res_masks, iou_pred, semantic_pred = outputs['low_res_masks'], outputs['iou_pred'], outputs[
+                'semantic_pred']
 
         fusion_outputs = {}
         if self.fusion_head is not None:
@@ -162,32 +147,16 @@ class SegMoTE(nn.Module):
                 'uncertainty': uncertainty,
                 'data_uncertainty': data_uncertainty,
             }
-        elif uses_expert_probabilities:
-            low_res_masks_by_mode = {'router': low_res_masks}
-            probabilities = outputs['expert_logits'].float().sigmoid()
-            eps = torch.finfo(probabilities.dtype).eps
-            if "mean" in token_modes:
-                low_res_masks_by_mode['mean'] = torch.logit(probabilities.mean(dim=1, keepdim=True), eps=eps)
-            if needs_token_scores:
-                alpha = 1.0 + F.softplus(outputs['token_scores'].float())
-                weights = alpha / alpha.sum(dim=1, keepdim=True)
-                fused_probability = (weights[:, :, None, None] * probabilities).sum(dim=1, keepdim=True)
-                low_res_masks_by_mode['dirichlet'] = torch.logit(fused_probability, eps=eps)
-
-            masks_by_mode = {
-                mode: F.interpolate(
-                    low_res_masks_by_mode[mode], size=self.image_size, mode='bilinear', align_corners=False,
-                ).float()
-                for mode in token_modes
-            }
-            low_res_masks = low_res_masks_by_mode[self.token_fusion]
-            masks = masks_by_mode[self.token_fusion]
-            if return_token_fusion_modes:
-                fusion_outputs = {
-                    'token_fusion_masks': masks_by_mode,
-                    'token_fusion_low_res_masks': low_res_masks_by_mode,
-                }
         else:
+            if fuse_tokens:
+                probabilities = outputs['expert_logits'].float().sigmoid()
+                if use_router_scores:
+                    alpha = 1.0 + F.softplus(outputs['token_scores'].float())
+                    weights = alpha / alpha.sum(dim=1, keepdim=True)
+                    fused_probability = (weights[:, :, None, None] * probabilities).sum(dim=1, keepdim=True)
+                else:
+                    fused_probability = probabilities.mean(dim=1, keepdim=True)
+                low_res_masks = torch.logit(fused_probability, eps=torch.finfo(probabilities.dtype).eps)
             masks = F.interpolate(low_res_masks, size=self.image_size, mode='bilinear', align_corners=False)
 
         outputs = {
@@ -199,15 +168,13 @@ class SegMoTE(nn.Module):
         }
         return outputs,loss,moe_idx
 
-    def forward(self, image, prompt, *, return_token_fusion_modes=False):
+    def forward(self, image, prompt):
         image_embedding, interm_embeddings = self.image_forward(image)
-        fusion_options = {"return_token_fusion_modes": True} if return_token_fusion_modes else {}
         return self.forward_decoder(
             image_embedding,
             prompt,
             interm_embeddings=interm_embeddings,
             test_mode=self.test_mode,
-            **fusion_options,
         )
 
     def supervised_prompts(self, classes, labels, pred_masks, low_res_masks, specify_prompt):

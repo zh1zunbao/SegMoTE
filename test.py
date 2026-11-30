@@ -2,8 +2,6 @@
 import numpy as np
 import random
 import os
-import json
-from pathlib import Path
 join = os.path.join
 from tqdm import tqdm
 from torch.backends import cudnn
@@ -18,7 +16,7 @@ import datetime
 import logging
 from checkpoint_utils import load_model_state, upgrade_legacy_state_dict
 from evidential import evidential_loss
-from model import SegMoTE, TOKEN_FUSION_MODES
+from model import SegMoTE
 from utils import FocalDice_MSELoss
 from torch.nn import CrossEntropyLoss
 import warnings
@@ -46,14 +44,9 @@ parser.add_argument('--pretrain_path', type=str, default='checkpoints/segmote_be
 parser.add_argument('--text_tokenizer_name', type=str, default='openai/clip-vit-base-patch32')
 parser.add_argument('--output_dir', type=str, default='outputs/eval')
 parser.add_argument('--no_overlays', action='store_true', help='Skip writing predicted and reference overlays.')
-fusion_group = parser.add_mutually_exclusive_group()
-fusion_group.add_argument('--dirichlet_fusion', action='store_true', help='Evaluate a trained Dirichlet fusion checkpoint.')
-fusion_group.add_argument('--token_fusion', choices=TOKEN_FUSION_MODES, help='Evaluate one token fusion mode (default: router).')
-fusion_group.add_argument(
-    '--compare_token_fusion', action='store_true',
-    help='Evaluate router, mean, and Dirichlet from one decoder pass per prompt.',
-)
-parser.add_argument('--token_fusion_json', help='Write per-image and mean IoU and Dice for single-device token fusion evaluation.')
+parser.add_argument('--dirichlet_fusion', action='store_true', help='Evaluate a trained Dirichlet fusion checkpoint.')
+parser.add_argument('--token_fusion', choices=('router', 'mean', 'dirichlet'), default='router',
+                    help='Choose how to combine expert masks with the released SegMoTE checkpoint.')
 parser.add_argument('--device', type=str, default='cuda')
 parser.add_argument('--mask_num', type=int, default=None)
 parser.add_argument('--prompt_mode', type=str, default='bboxes')
@@ -68,15 +61,10 @@ parser.add_argument('-num_workers', type=int, default=1)
 args = parser.parse_args()
 if args.dirichlet_fusion and not os.path.isfile(args.pretrain_path):
     parser.error(f'Dirichlet fusion checkpoint not found at {args.pretrain_path}')
-if args.compare_token_fusion and (args.multi_gpu or args.dist or args.inter_num != 1 or args.batch_size != 1):
-    parser.error('--compare_token_fusion requires one device, --inter_num 1, and --batch_size 1')
-if args.token_fusion_json and (args.multi_gpu or args.dist or args.dirichlet_fusion):
-    parser.error('--token_fusion_json requires single-device token fusion evaluation')
 os.environ["CUDA_VISIBLE_DEVICES"] = ','.join([str(i) for i in args.gpu_ids])
 
 logger = logging.getLogger(__name__)
 LOG_OUT_DIR = join(args.work_dir, args.task_name)
-EVAL_SEED = 42
 
 MODEL_SAVE_PATH = join(args.work_dir, args.task_name)
 if args.multi_gpu:
@@ -118,13 +106,14 @@ def build_model(args):
         text_tokenizer_name=args.text_tokenizer_name,
         dirichlet_fusion=args.dirichlet_fusion,
         load_text_tokenizer=uses_text,
-        token_fusion=args.token_fusion or 'router',
+        token_fusion=args.token_fusion,
     ).to(args.device)
     if args.multi_gpu:
         segmote = DDP(segmote, device_ids=[args.rank], output_device=args.rank)
     return segmote
 
 RESULT_SAVE_DIR = args.output_dir
+RESULT_SAVE_DIR_label = os.path.join(args.output_dir, "labels")
 
 class BaseTester:
     def __init__(self, model, dataloaders, args):
@@ -167,7 +156,7 @@ class BaseTester:
         else:
             if has_fusion_weights:
                 raise ValueError('Pass --dirichlet_fusion to evaluate the fusion checkpoint')
-            if self.args.compare_token_fusion or self.args.token_fusion is not None:
+            if self.args.token_fusion != 'router':
                 load_model_state(target_model, state_dict)
             else:
                 target_model.load_state_dict(upgrade_legacy_state_dict(state_dict), strict=False)
@@ -192,13 +181,6 @@ class BaseTester:
     def postprocessing_mask(self, pred_masks, ori_size):
         masks = F.interpolate(pred_masks, ori_size, mode='bilinear')
         return masks
-
-    @staticmethod
-    def average_metrics(scores):
-        return {
-            'iou': float(np.mean([score['iou'] for score in scores])),
-            'dice': float(np.mean([score['dice'] for score in scores])),
-        }
 
     def interaction(self, model, image_embedding, low_masks, mask_preds, labels,interm_embeddings,if_prompt,test_mode):
         with torch.no_grad():
@@ -310,13 +292,10 @@ class BaseTester:
         else:
             model = self.model
 
-        compare = self.args.compare_token_fusion
-        selected_mode = self.args.token_fusion or 'router'
-        modes = TOKEN_FUSION_MODES if compare else (selected_mode,)
-        decoder_options = {'return_token_fusion_modes': True} if compare else {}
+        tbar = tqdm(self.dataloaders)
 
-        per_image = []
-        for batch_input in tqdm(self.dataloaders):
+        avg_dice = []
+        for step, batch_input in enumerate(tbar):
             images, labels = batch_input["image"].to(device), batch_input["label"].to(device).type(torch.long)
             ori_labels = batch_input["ori_label"].to(device).type(torch.long)
             target_list = batch_input['target_list']
@@ -329,9 +308,8 @@ class BaseTester:
             image_embedding,interm_embeddings = model.image_forward(images)
 
             test_prompts = {}
-            category_scores = {mode: [] for mode in modes}
-            category_losses = []
-            overlays_to_save = {mode: [] for mode in modes}
+            image_level_metrics = {'loss':[],'iou':[],'dice':[],'category_pred':[]}
+            overlays_to_save = []
             overlays_to_save_label = []
             for cls_idx in range(len(target_list)):
                 labels_cls = labels[cls_idx:cls_idx+1]
@@ -352,109 +330,69 @@ class BaseTester:
                     test_prompts,
                     interm_embeddings=interm_embeddings,
                     test_mode=self.args.test_mode,
-                    **decoder_options,
                 )
 
-                if compare:
-                    masks_by_mode = outputs['token_fusion_masks']
-                else:
-                    mask_preds = outputs['masks']
-                    loss = self.mask_loss(outputs, labels_cls, loss_moe)
-                    if self.args.inter_num > 1:
-                        image_embedding = image_embedding.detach()
-                        loss, mask_preds = self.interaction(
-                            model,
-                            image_embedding,
-                            outputs['low_res_masks'],
-                            mask_preds,
-                            labels_cls,
-                            interm_embeddings,
-                            if_prompt,
-                            self.args.test_mode,
-                        )
-                    category_losses.append(loss.item())
-                    masks_by_mode = {selected_mode: mask_preds}
+                mask_preds, low_masks = outputs['masks'], outputs['low_res_masks']
+                loss = self.mask_loss(outputs, labels_cls, loss_moe)
 
-                for mode in modes:
-                    ori_preds = self.postprocessing_mask(masks_by_mode[mode], ori_labels_cls.shape[-2:])
-                    iou, dice = self.get_iou_and_dice(ori_preds, ori_labels_cls)
-                    category_scores[mode].append({'iou': iou, 'dice': dice})
-                    if not self.args.no_overlays:
-                        overlays_to_save[mode].append((ori_preds, cls_idx, str(target_list[cls_idx])))
+                if self.args.inter_num > 1:
+                    image_embedding = image_embedding.detach()
+                    loss, mask_preds = self.interaction(
+                        model,
+                        image_embedding,
+                        low_masks,
+                        mask_preds,
+                        labels_cls,
+                        interm_embeddings,
+                        if_prompt,
+                        self.args.test_mode,
+                    )
+
+                ori_preds = self.postprocessing_mask(mask_preds, ori_labels.shape[-2:])
+
+                category_iou, category_dice = self.get_iou_and_dice(ori_preds, ori_labels_cls)
+
+                image_level_metrics['loss'].append(loss.item())
+                image_level_metrics['iou'].append(category_iou)
+                image_level_metrics['dice'].append(category_dice)
 
                 if not self.args.no_overlays:
+                    overlays_to_save.append((ori_preds, cls_idx, str(target_list[cls_idx])))
                     overlays_to_save_label.append((labels_cls, cls_idx, str(target_list[cls_idx])))
 
-            image_scores = {mode: self.average_metrics(scores) for mode, scores in category_scores.items()}
-            per_image.append({'image': image_root, 'num_classes': len(target_list), 'metrics': image_scores})
-
             if not self.args.no_overlays:
-                for mode in modes:
-                    output_dir = join(self.args.output_dir, mode) if compare else self.args.output_dir
-                    self.save_overlay_multi(
-                        image_path=image_root,
-                        overlays=overlays_to_save[mode],
-                        save_dir=output_dir,
-                        alpha=0.3,
-                        dice=image_scores[mode]['dice'],
-                    )
+                self.save_overlay_multi(
+                    image_path=image_root,
+                    overlays=overlays_to_save,
+                    save_dir=RESULT_SAVE_DIR,
+                    alpha=0.3,
+                    dice=np.mean(image_level_metrics['dice'])
+                )
+
                 self.save_overlay_multi(
                     image_path=image_root,
                     overlays=overlays_to_save_label,
-                    save_dir=join(self.args.output_dir, 'labels'),
+                    save_dir=RESULT_SAVE_DIR_label,
                     alpha=0.3,
-                    dice=image_scores[selected_mode]['dice'],
+                    dice=np.mean(image_level_metrics['dice'])
                 )
 
-            if compare:
-                for mode, score in image_scores.items():
-                    logger.info('%s, %s, iou: %.4f, dice: %.4f', image_root, mode, score['iou'], score['dice'])
-            else:
-                score = image_scores[selected_mode]
-                logger.info(
-                    '%s, loss: %.4f, iou: %.4f, dice: %.4f',
-                    image_root, np.mean(category_losses), score['iou'], score['dice'],
-                )
+            loss = np.mean(image_level_metrics['loss'])
+            iou = np.mean(image_level_metrics['iou'])
+            dice = np.mean(image_level_metrics['dice'])
+            avg_dice.append(dice)
 
-        if not per_image:
-            raise RuntimeError('No images were evaluated')
-        mean_metrics = {
-            mode: self.average_metrics([sample['metrics'][mode] for sample in per_image]) for mode in modes
-        }
+            logger.info(f"{image_root}, loss: {loss:.4f}, iou: {iou:.4f}, dice: {dice:.4f}")
+
         if self.args.multi_gpu:
-            score = mean_metrics[selected_mode]
-            local_metrics = torch.tensor([score['iou'], score['dice']], device=device)
-            dist.all_reduce(local_metrics, op=dist.ReduceOp.SUM)
-            iou, dice = (local_metrics / dist.get_world_size()).tolist()
-            mean_metrics[selected_mode] = {'iou': iou, 'dice': dice}
-
-        if compare:
-            print(f'Token fusion comparison over {len(per_image)} images')
-            for mode, score in mean_metrics.items():
-                message = f"{mode:>9}  Dice {score['dice']:.6f}  IoU {score['iou']:.6f}"
-                logger.info(message)
-                print(message)
+            local_dice = torch.tensor([float(np.mean(avg_dice))]).to(self.args.device)
+            dist.all_reduce(local_dice, op=dist.ReduceOp.SUM)
+            Avg_dice = local_dice.item() / dist.get_world_size()
         else:
-            score = mean_metrics[selected_mode]
-            for name, metric in (('Dice', 'dice'), ('IoU', 'iou')):
-                message = f"{'*'*10} Image Avg {name}: {score[metric]:.4f} {'*'*10}"
-                logger.info(message)
-                print(message)
+            Avg_dice = np.mean(avg_dice)
 
-        if self.args.token_fusion_json:
-            output_path = Path(self.args.token_fusion_json)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            result = {
-                'config': dict(vars(self.args), device=str(device), seed=EVAL_SEED),
-                'num_images': len(per_image),
-                'mean': mean_metrics,
-                'per_image': per_image,
-            }
-            with output_path.open('w', encoding='utf-8') as output:
-                json.dump(result, output, indent=2, ensure_ascii=False)
-                output.write('\n')
-            print(f'Wrote token fusion metrics to {output_path}')
-
+        logger.info(f"{'*'*10} Image Avg Dice: {Avg_dice:.4f} {'*'*10}")
+        print(f"{'*'*10} Image Avg Dice: {Avg_dice:.4f} {'*'*10}")
         logger.info(f'args : {self.args}')
         logger.info('=====================================================================')
 
@@ -494,9 +432,9 @@ def main():
     if args.multi_gpu:
         mp.spawn(main_worker, nprocs=args.world_size, args=(args, ))
     else:
-        random.seed(EVAL_SEED)
-        np.random.seed(EVAL_SEED)
-        torch.manual_seed(EVAL_SEED)
+        random.seed(42)
+        np.random.seed(42)
+        torch.manual_seed(42)
         dataloaders = get_multi_loader(args)
         model = build_model(args)
         tester = BaseTester(model, dataloaders, args)

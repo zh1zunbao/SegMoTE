@@ -129,6 +129,21 @@ python test.py \
   --output_dir outputs/BTCV
 ```
 
+### Training-free token fusion
+
+Use the released SegMoTE checkpoint with `--token_fusion dirichlet` to
+average the four expert mask probabilities with weights proportional to
+`1 + softplus(score)`. Each score is the expert token's highest raw routing
+logit in the final decoder layer. The `mean` mode uses equal weights, and
+the default `router` mode selects one mask.
+
+```bash
+python test.py --data_dir ../SegMoTE-assets/dataset --dataset_list ISIC2016 \
+  --sam_checkpoint ../SegMoTE-assets/checkpoints/sam_b.pth \
+  --pretrain_path ../SegMoTE-assets/checkpoints/segmote.pth \
+  --prompt_mode bboxes --token_fusion dirichlet --device cpu --no_overlays
+```
+
 ## Training
 
 Train SegMoTE from the base initialization checkpoint:
@@ -155,25 +170,6 @@ python train.py \
 ```
 
 
-## Training-free token fusion
-
-`--token_fusion dirichlet` uses the published SegMoTE weights. For each of the
-four output tokens, take its highest raw expert-routing logit in the final
-decoder layer as `s`. Set `alpha = 1 + softplus(s)` and normalize the four
-concentrations to sum to one. Use these weights to average the four foreground
-probability maps on the decoder grid. The default `router` selects one mask;
-`mean` gives each mask equal weight.
-
-To compare all three on the same bounding box and decoder pass per image:
-
-```bash
-OMP_NUM_THREADS=4 python test.py --data_dir ../SegMoTE-assets/dataset --dataset_list ISIC2016 \
-  --sam_checkpoint ../SegMoTE-assets/checkpoints/sam_b.pth \
-  --pretrain_path ../SegMoTE-assets/checkpoints/segmote.pth --image_size 512 \
-  --prompt_mode bboxes --compare_token_fusion --device cpu --no_overlays \
-  --token_fusion_json outputs/isic2016_token_comparison.json
-```
-
 ## Optional Dirichlet output fusion
 
 `train_fusion.py` freezes SegMoTE and trains a 114-parameter head on all four
@@ -198,7 +194,8 @@ python test.py --data_dir dataset --dataset_list ISIC2016 \
 Use `--device cpu` for CPU execution. Training saves only the best validation
 checkpoint; `--resume PATH` continues from it with matching configuration.
 Evaluation requires trained fusion weights. Bounding boxes come from ground
-truth, so these runs measure prompted segmentation.
+truth, so these runs measure prompted segmentation. Without
+`--dirichlet_fusion`, evaluation uses the original model path.
 
 ## Citation
 
