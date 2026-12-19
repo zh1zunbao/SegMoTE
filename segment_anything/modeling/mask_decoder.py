@@ -101,6 +101,7 @@ class MaskDecoder(nn.Module):
             fixed_moe_idx: Optional[torch.Tensor] = None,
             fixed_gates_token=None,
             return_expert_logits: bool = False,
+            soft_routing_temp: Optional[float] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
@@ -124,7 +125,12 @@ class MaskDecoder(nn.Module):
             mask_slice = slice(0, 1)
 
         selected_idx = moe_idx if fixed_moe_idx is None else fixed_moe_idx.to(device=masks.device, dtype=torch.long)
-        masks_selected = masks[torch.arange(masks.size(0), device=masks.device), selected_idx, :, :]
+        if soft_routing_temp is not None:
+            token_scores = self.transformer.layers[-1].last_token_scores_grad
+            weights = F.softmax(token_scores / float(soft_routing_temp), dim=1)
+            masks_selected = (weights[:, :, None, None].to(dtype=masks.dtype) * masks).sum(dim=1)
+        else:
+            masks_selected = masks[torch.arange(masks.size(0), device=masks.device), selected_idx, :, :]
         expert_logits = masks
         masks = masks[:, mask_slice, :, :]
         iou_pred = iou_pred[:, mask_slice]
@@ -133,6 +139,7 @@ class MaskDecoder(nn.Module):
                    'candidate_masks': masks}
         if return_expert_logits:
             outputs['expert_logits'] = expert_logits
+            outputs['token_scores'] = getattr(self.transformer.layers[-1], 'last_token_scores_grad', None)
         return outputs,loss,selected_idx
 
     def predict_masks(

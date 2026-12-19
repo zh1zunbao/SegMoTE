@@ -100,8 +100,10 @@ class TwoWayTransformer(nn.Module):
             embedding_dim, num_heads, downsample_rate=attention_downsample_rate
         )
         self.norm_final_attn = nn.LayerNorm(embedding_dim)
+        self.dynamic_gate_generator = None
+        self._gated_attention_modules = []
 
-    def enable_head_gates(self, scope: str = "t2i") -> Tuple[nn.Parameter, ...]:
+    def enable_head_gates(self, scope: str = "t2i", dynamic: bool = False, hidden_dim: int = 32) -> Tuple[nn.Parameter, ...]:
         """Enable head gates on selected decoder attention modules.
 
         Supported scopes:
@@ -109,13 +111,19 @@ class TwoWayTransformer(nn.Module):
         - 'post_router_16': layers[1].cross_attn_image_to_token + final_attn_token_to_image (16 heads, strictly post-router)
         - 'post_router_24': layers[0,1].cross_attn_image_to_token + final_attn_token_to_image (24 heads)
         - 'decoder_all_56': all 7 attention modules in TwoWayTransformer (56 heads)
+        - 'per_expert_96': per-expert (4x8) head gates on L0.t2i, L1.t2i, final.t2i (96 params)
+        - 'post_per_expert_40': L1.i2t (8 shared) + final.t2i (4x8 per-expert) (40 params, strictly post-router)
         """
+        per_expert_flags = []
         if scope == "t2i":
             modules = [layer.cross_attn_token_to_image for layer in self.layers]
+            per_expert_flags = [False] * len(modules)
         elif scope == "post_router_16":
             modules = [self.layers[-1].cross_attn_image_to_token, self.final_attn_token_to_image]
+            per_expert_flags = [False, False]
         elif scope == "post_router_24":
             modules = [layer.cross_attn_image_to_token for layer in self.layers] + [self.final_attn_token_to_image]
+            per_expert_flags = [False] * len(modules)
         elif scope == "decoder_all_56":
             modules = []
             for layer in self.layers:
@@ -125,15 +133,47 @@ class TwoWayTransformer(nn.Module):
                     layer.cross_attn_image_to_token,
                 ])
             modules.append(self.final_attn_token_to_image)
+            per_expert_flags = [False] * len(modules)
+        elif scope == "per_expert_96":
+            modules = [layer.cross_attn_token_to_image for layer in self.layers] + [self.final_attn_token_to_image]
+            per_expert_flags = [True, True, True]
+        elif scope == "post_per_expert_40":
+            modules = [self.layers[-1].cross_attn_image_to_token, self.final_attn_token_to_image]
+            per_expert_flags = [False, True]
         else:
             raise ValueError(f"Unknown head gate scope: {scope}")
-        return tuple(module.enable_head_gates() for module in modules)
+
+        self._gated_attention_modules = list(modules)
+        params = tuple(
+            module.enable_head_gates(per_expert=pe)
+            for module, pe in zip(modules, per_expert_flags)
+        )
+        if dynamic:
+            total_gates = sum(p.numel() for p in params)
+            device = self.final_attn_token_to_image.q_proj.weight.device
+            dtype = self.final_attn_token_to_image.q_proj.weight.dtype
+            gen = nn.Sequential(
+                nn.LayerNorm(self.embedding_dim),
+                nn.Linear(self.embedding_dim, hidden_dim),
+                nn.GELU(),
+                nn.Linear(hidden_dim, total_gates),
+            ).to(device=device, dtype=dtype)
+            nn.init.zeros_(gen[-1].weight)
+            nn.init.zeros_(gen[-1].bias)
+            self.dynamic_gate_generator = gen
+        else:
+            self.dynamic_gate_generator = None
+        return params
 
     def disable_head_gates(self) -> None:
         """Disable all head gates in TwoWayTransformer."""
+        self.dynamic_gate_generator = None
+        self._gated_attention_modules = []
         for module in self.modules():
             if isinstance(module, Attention):
                 module.head_gates = None
+                module._dynamic_gates = None
+                module._per_expert_gates = False
 
     def forward(
         self,
@@ -147,6 +187,15 @@ class TwoWayTransformer(nn.Module):
 
 
         bs, c, h, w = image_embedding.shape
+        if self.dynamic_gate_generator is not None and self._gated_attention_modules:
+            pooled = image_embedding.mean(dim=(2, 3))  # [B, C]
+            deltas = 0.5 * torch.tanh(self.dynamic_gate_generator(pooled))
+            offset = 0
+            for mod in self._gated_attention_modules:
+                n = mod.head_gates.numel()
+                d_slice = deltas[:, offset:offset + n].view(bs, *mod.head_gates.shape)
+                mod._dynamic_gates = mod.head_gates.unsqueeze(0) + d_slice
+                offset += n
         image_embedding = image_embedding.flatten(2).permute(0, 2, 1)
         image_pe = image_pe.flatten(2).permute(0, 2, 1)
 
@@ -155,24 +204,28 @@ class TwoWayTransformer(nn.Module):
         keys = image_embedding
 
 
-        for layer_idx, layer in enumerate(self.layers):
-            layer_fixed_gates = None if fixed_gates_token is None else fixed_gates_token[layer_idx]
-            queries, keys,loss,moe_idx = layer(
-                queries=queries,
-                keys=keys,
-                query_pe=point_embedding,
-                key_pe=image_pe,
-                inter=inter,
-                test_mode=test_mode,
-                fixed_gates_token=layer_fixed_gates,
-            )
+        try:
+            for layer_idx, layer in enumerate(self.layers):
+                layer_fixed_gates = None if fixed_gates_token is None else fixed_gates_token[layer_idx]
+                queries, keys,loss,moe_idx = layer(
+                    queries=queries,
+                    keys=keys,
+                    query_pe=point_embedding,
+                    key_pe=image_pe,
+                    inter=inter,
+                    test_mode=test_mode,
+                    fixed_gates_token=layer_fixed_gates,
+                )
 
 
-        q = queries + point_embedding
-        k = keys + image_pe
-        attn_out = self.final_attn_token_to_image(q=q, k=k, v=keys)
-        queries = queries + attn_out
-        queries = self.norm_final_attn(queries)
+            q = queries + point_embedding
+            k = keys + image_pe
+            attn_out = self.final_attn_token_to_image(q=q, k=k, v=keys)
+            queries = queries + attn_out
+            queries = self.norm_final_attn(queries)
+        finally:
+            for mod in self._gated_attention_modules:
+                mod._dynamic_gates = None
 
         return queries, keys,loss,moe_idx
 
@@ -375,6 +428,7 @@ class TwoWayAttentionBlock(nn.Module):
 
 
             token_scores = top_k_logits_token.squeeze(-1)
+            self.last_token_scores_grad = token_scores
             max_scores, max_token_idx = torch.max(token_scores, dim=1)
             if self.k >1:
                 tok_max_scores, tok_argmax_k = torch.max(token_scores, dim=2)
@@ -443,11 +497,17 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(embedding_dim, self.internal_dim)
         self.out_proj = nn.Linear(self.internal_dim, embedding_dim)
         self.register_parameter("head_gates", None)
+        self._per_expert_gates = False
+        self._expert_slice = slice(9, 13)
+        self._dynamic_gates = None
 
-    def enable_head_gates(self) -> nn.Parameter:
-        if self.head_gates is None:
+    def enable_head_gates(self, per_expert: bool = False, num_experts: int = 4, expert_slice: slice = slice(9, 13)) -> nn.Parameter:
+        self._per_expert_gates = per_expert
+        self._expert_slice = expert_slice
+        shape = (num_experts, self.num_heads) if per_expert else (self.num_heads,)
+        if self.head_gates is None or tuple(self.head_gates.shape) != shape:
             # 全 1 初始化让每个头以原有的幅度输出。
-            self.head_gates = nn.Parameter(self.q_proj.weight.new_ones((self.num_heads,)))
+            self.head_gates = nn.Parameter(self.q_proj.weight.new_ones(shape))
         return self.head_gates
 
     def _separate_heads(self, x: Tensor, num_heads: int) -> Tensor:
@@ -482,12 +542,27 @@ class Attention(nn.Module):
 
 
         out = attn @ v
-        gates = self.head_gates
+        gates = self._dynamic_gates if self._dynamic_gates is not None else self.head_gates
         if gates is not None:
             # 区间内直接使用门控值，使门控在 0 和 1 处也能得到梯度。
-            gates = torch.where((gates >= 0) & (gates <= 1), gates, gates.clamp(0, 1))
-            # 在拼接各头之前，每个门控缩放对应头的整个输出。
-            out = out * gates.to(dtype=out.dtype).view(1, self.num_heads, 1, 1)
+            gates = torch.where((gates >= 0) & (gates <= 1), gates, gates.clamp(0, 1)).to(dtype=out.dtype)
+            if self._per_expert_gates:
+                # Per-expert gates: static [E, H] or dynamic [B, E, H], applied to expert token positions.
+                b_sz, n_h, n_tok, _ = out.shape
+                tok_scale = out.new_ones((b_sz, n_h, n_tok, 1))
+                if gates.ndim == 2:
+                    # [E, H] -> [1, H, E, 1]
+                    tok_scale[:, :, self._expert_slice, :] = gates.transpose(0, 1).view(1, n_h, -1, 1)
+                else:
+                    # [B, E, H] -> [B, H, E, 1]
+                    tok_scale[:, :, self._expert_slice, :] = gates.transpose(1, 2).unsqueeze(-1)
+                out = out * tok_scale
+            else:
+                if gates.ndim == 1:
+                    out = out * gates.view(1, self.num_heads, 1, 1)
+                else:
+                    # Dynamic [B, H] -> [B, H, 1, 1]
+                    out = out * gates.view(gates.shape[0], self.num_heads, 1, 1)
         out = self._recombine_heads(out)
         out = self.out_proj(out)
 

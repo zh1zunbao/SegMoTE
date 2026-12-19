@@ -51,7 +51,7 @@ class SegMoTE(nn.Module):
 
         if self.test_mode:
             return_img_embed = image_embedding
-            return_interm_embed = interm_embeddings[0].detach().clone()
+            return_interm_embed = interm_embeddings[0] if torch.is_grad_enabled() else interm_embeddings[0].detach().clone()
         else:
             interm_embeddings_repeat = []
             interm_embedding = interm_embeddings[0].detach().clone()
@@ -81,6 +81,7 @@ class SegMoTE(nn.Module):
         fixed_moe_idx=None,
         fixed_gates_token=None,
         return_expert_logits=False,
+        soft_routing_temp=None,
     ):
         if  prompt.get("point_coords", None) is None:
             points = None
@@ -108,6 +109,7 @@ class SegMoTE(nn.Module):
             fixed_moe_idx=fixed_moe_idx,
             fixed_gates_token=fixed_gates_token,
             return_expert_logits=return_expert_logits,
+            soft_routing_temp=soft_routing_temp,
           )
 
         if self.multimask_output:
@@ -128,6 +130,7 @@ class SegMoTE(nn.Module):
         }
         if return_expert_logits:
             result['expert_logits'] = outputs['expert_logits']
+            result['token_scores'] = outputs.get('token_scores', None)
         return result,loss,moe_idx
 
     def forward(self, image, prompt):
