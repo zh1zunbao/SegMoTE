@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Environment / local config
+.env
+.env.example
+
+# Data, checkpoints, and outputs
+outputs/
+checkpoints/
+work_dir/
+dataset/
+datasets/
+*.pth
+*.pt
+*.npz
+*.zip
+*.tar
+*.tar.gz
+*.log

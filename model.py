@@ -18,6 +18,7 @@ class SegMoTE(nn.Module):
         category_weights=None,
         select_mask_num=None,
         text_tokenizer_name="openai/clip-vit-base-patch32",
+        load_text_tokenizer=True,
         ):
         super().__init__()
 
@@ -27,7 +28,7 @@ class SegMoTE(nn.Module):
         self.prompt_encoder = sam.prompt_encoder
         self.text_model = sam.text_model
         self.text_out_dim = sam.text_out_dim
-        self.tokenizer = AutoTokenizer.from_pretrained(text_tokenizer_name)
+        self.tokenizer = AutoTokenizer.from_pretrained(text_tokenizer_name) if load_text_tokenizer else None
         self.test_mode = test_mode
         self.multimask_output = multimask_output
         self.category_weights = category_weights
@@ -69,7 +70,18 @@ class SegMoTE(nn.Module):
 
         return return_img_embed,return_interm_embed
 
-    def forward_decoder(self, image_embedding, prompt,interm_embeddings,test_mode=False,inter=False,if_prompt=None):
+    def forward_decoder(
+        self,
+        image_embedding,
+        prompt,
+        interm_embeddings,
+        test_mode=False,
+        inter=False,
+        if_prompt=None,
+        fixed_moe_idx=None,
+        fixed_gates_token=None,
+        return_expert_logits=False,
+    ):
         if  prompt.get("point_coords", None) is None:
             points = None
         else:
@@ -93,6 +105,9 @@ class SegMoTE(nn.Module):
             inter=inter,
             if_prompt=if_prompt,
             test_mode=test_mode,
+            fixed_moe_idx=fixed_moe_idx,
+            fixed_gates_token=fixed_gates_token,
+            return_expert_logits=return_expert_logits,
           )
 
         if self.multimask_output:
@@ -105,13 +120,15 @@ class SegMoTE(nn.Module):
 
         masks = F.interpolate(low_res_masks, size=self.image_size, mode='bilinear', align_corners=False)
 
-        outputs = {
+        result = {
             'masks': masks.float(),
             'low_res_masks': low_res_masks,
             'iou_pred': iou_pred,
             'semantic_pred': semantic_pred,
         }
-        return outputs,loss,moe_idx
+        if return_expert_logits:
+            result['expert_logits'] = outputs['expert_logits']
+        return result,loss,moe_idx
 
     def forward(self, image, prompt):
         image_embedding, interm_embeddings = self.image_forward(image)

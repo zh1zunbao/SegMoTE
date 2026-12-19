@@ -98,6 +98,9 @@ class MaskDecoder(nn.Module):
             inter:bool,
             if_prompt,
             test_mode,
+            fixed_moe_idx: Optional[torch.Tensor] = None,
+            fixed_gates_token=None,
+            return_expert_logits: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
@@ -110,7 +113,8 @@ class MaskDecoder(nn.Module):
             interm_embeddings=interm_embeddings,
             inter=inter,
             if_prompt= if_prompt,
-            test_mode=test_mode
+            test_mode=test_mode,
+            fixed_gates_token=fixed_gates_token,
         )
 
 
@@ -119,13 +123,17 @@ class MaskDecoder(nn.Module):
         else:
             mask_slice = slice(0, 1)
 
-        masks_selected = masks[torch.arange(masks.size(0)), moe_idx, :, :]
+        selected_idx = moe_idx if fixed_moe_idx is None else fixed_moe_idx.to(device=masks.device, dtype=torch.long)
+        masks_selected = masks[torch.arange(masks.size(0), device=masks.device), selected_idx, :, :]
+        expert_logits = masks
         masks = masks[:, mask_slice, :, :]
         iou_pred = iou_pred[:, mask_slice]
         semantic_pred = semantic_pred[:, mask_slice, :]
         outputs = {'low_res_masks': masks_selected, 'iou_pred': iou_pred, 'semantic_pred': semantic_pred,
                    'candidate_masks': masks}
-        return outputs,loss,moe_idx
+        if return_expert_logits:
+            outputs['expert_logits'] = expert_logits
+        return outputs,loss,selected_idx
 
     def predict_masks(
             self,
@@ -138,6 +146,7 @@ class MaskDecoder(nn.Module):
             inter: bool,
             if_prompt,
             test_mode,
+            fixed_gates_token=None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
@@ -166,7 +175,9 @@ class MaskDecoder(nn.Module):
         b, c, h, w = src.shape
 
 
-        hs, src,loss,moe_idx = self.transformer(src, pos_src, tokens,inter,test_mode)
+        hs, src,loss,moe_idx = self.transformer(
+            src, pos_src, tokens, inter, test_mode, fixed_gates_token=fixed_gates_token,
+        )
         iou_token_out = hs[:, 0, :]
         mask_tokens_out = hs[:, 1: (1 + self.num_mask_tokens), :]
         semantic_tokens_out = hs[:, (1 + self.num_mask_tokens):(num_tokens - sparse_dim - self.num_expert_tokens), :]

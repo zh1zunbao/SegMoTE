@@ -101,6 +101,40 @@ class TwoWayTransformer(nn.Module):
         )
         self.norm_final_attn = nn.LayerNorm(embedding_dim)
 
+    def enable_head_gates(self, scope: str = "t2i") -> Tuple[nn.Parameter, ...]:
+        """Enable head gates on selected decoder attention modules.
+
+        Supported scopes:
+        - 't2i': layers[0,1].cross_attn_token_to_image (16 heads, pre-router)
+        - 'post_router_16': layers[1].cross_attn_image_to_token + final_attn_token_to_image (16 heads, strictly post-router)
+        - 'post_router_24': layers[0,1].cross_attn_image_to_token + final_attn_token_to_image (24 heads)
+        - 'decoder_all_56': all 7 attention modules in TwoWayTransformer (56 heads)
+        """
+        if scope == "t2i":
+            modules = [layer.cross_attn_token_to_image for layer in self.layers]
+        elif scope == "post_router_16":
+            modules = [self.layers[-1].cross_attn_image_to_token, self.final_attn_token_to_image]
+        elif scope == "post_router_24":
+            modules = [layer.cross_attn_image_to_token for layer in self.layers] + [self.final_attn_token_to_image]
+        elif scope == "decoder_all_56":
+            modules = []
+            for layer in self.layers:
+                modules.extend([
+                    layer.self_attn,
+                    layer.cross_attn_token_to_image,
+                    layer.cross_attn_image_to_token,
+                ])
+            modules.append(self.final_attn_token_to_image)
+        else:
+            raise ValueError(f"Unknown head gate scope: {scope}")
+        return tuple(module.enable_head_gates() for module in modules)
+
+    def disable_head_gates(self) -> None:
+        """Disable all head gates in TwoWayTransformer."""
+        for module in self.modules():
+            if isinstance(module, Attention):
+                module.head_gates = None
+
     def forward(
         self,
         image_embedding: Tensor,
@@ -108,6 +142,7 @@ class TwoWayTransformer(nn.Module):
         point_embedding: Tensor,
         inter: bool,
         test_mode,
+        fixed_gates_token=None,
     ) -> Tuple[Tensor, Tensor]:
 
 
@@ -120,14 +155,16 @@ class TwoWayTransformer(nn.Module):
         keys = image_embedding
 
 
-        for layer in self.layers:
+        for layer_idx, layer in enumerate(self.layers):
+            layer_fixed_gates = None if fixed_gates_token is None else fixed_gates_token[layer_idx]
             queries, keys,loss,moe_idx = layer(
                 queries=queries,
                 keys=keys,
                 query_pe=point_embedding,
                 key_pe=image_pe,
                 inter=inter,
-                test_mode=test_mode
+                test_mode=test_mode,
+                fixed_gates_token=layer_fixed_gates,
             )
 
 
@@ -292,7 +329,8 @@ class TwoWayAttentionBlock(nn.Module):
 
 
     def forward(
-        self, queries: Tensor, keys: Tensor, query_pe: Tensor, key_pe: Tensor,test_mode,inter=False,loss_coef=1e-1
+        self, queries: Tensor, keys: Tensor, query_pe: Tensor, key_pe: Tensor,test_mode,inter=False,loss_coef=1e-1,
+        fixed_gates_token=None,
     ) -> Tuple[Tensor, Tensor]:
 
         if self.skip_first_layer_pe:
@@ -330,6 +368,8 @@ class TwoWayAttentionBlock(nn.Module):
         if inter==False:
             gates_token, load_token, logits_token, top_k_logits_token, top_k_indexs_token = self.noisy_top_k_gating_token(
                 queries_back, test_mode,)
+            if fixed_gates_token is not None:
+                gates_token = fixed_gates_token.to(device=gates_token.device, dtype=gates_token.dtype)
             self.last_gates_token = gates_token.detach()
             self.last_hw = (32, 32)
 
@@ -402,6 +442,13 @@ class Attention(nn.Module):
         self.k_proj = nn.Linear(embedding_dim, self.internal_dim)
         self.v_proj = nn.Linear(embedding_dim, self.internal_dim)
         self.out_proj = nn.Linear(self.internal_dim, embedding_dim)
+        self.register_parameter("head_gates", None)
+
+    def enable_head_gates(self) -> nn.Parameter:
+        if self.head_gates is None:
+            # 全 1 初始化让每个头以原有的幅度输出。
+            self.head_gates = nn.Parameter(self.q_proj.weight.new_ones((self.num_heads,)))
+        return self.head_gates
 
     def _separate_heads(self, x: Tensor, num_heads: int) -> Tensor:
         b, n, c = x.shape
@@ -435,6 +482,12 @@ class Attention(nn.Module):
 
 
         out = attn @ v
+        gates = self.head_gates
+        if gates is not None:
+            # 区间内直接使用门控值，使门控在 0 和 1 处也能得到梯度。
+            gates = torch.where((gates >= 0) & (gates <= 1), gates, gates.clamp(0, 1))
+            # 在拼接各头之前，每个门控缩放对应头的整个输出。
+            out = out * gates.to(dtype=out.dtype).view(1, self.num_heads, 1, 1)
         out = self._recombine_heads(out)
         out = self.out_proj(out)
 
