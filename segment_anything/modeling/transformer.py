@@ -102,6 +102,7 @@ class TwoWayTransformer(nn.Module):
         self.norm_final_attn = nn.LayerNorm(embedding_dim)
         self.dynamic_gate_generator = None
         self._gated_attention_modules = []
+        self._external_dynamic_gates = None
 
     def enable_head_gates(self, scope: str = "t2i", dynamic: bool = False, hidden_dim: int = 32) -> Tuple[nn.Parameter, ...]:
         """Enable head gates on selected decoder attention modules.
@@ -169,6 +170,7 @@ class TwoWayTransformer(nn.Module):
         """Disable all head gates in TwoWayTransformer."""
         self.dynamic_gate_generator = None
         self._gated_attention_modules = []
+        self._external_dynamic_gates = None
         for module in self.modules():
             if isinstance(module, Attention):
                 module.head_gates = None
@@ -187,7 +189,13 @@ class TwoWayTransformer(nn.Module):
 
 
         bs, c, h, w = image_embedding.shape
-        if self.dynamic_gate_generator is not None and self._gated_attention_modules:
+        if self._external_dynamic_gates is not None and self._gated_attention_modules:
+            offset = 0
+            for mod in self._gated_attention_modules:
+                n = mod.head_gates.numel()
+                mod._dynamic_gates = self._external_dynamic_gates[:, offset:offset + n].view(bs, *mod.head_gates.shape)
+                offset += n
+        elif self.dynamic_gate_generator is not None and self._gated_attention_modules:
             pooled = image_embedding.mean(dim=(2, 3))  # [B, C]
             deltas = 0.5 * torch.tanh(self.dynamic_gate_generator(pooled))
             offset = 0

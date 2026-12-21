@@ -50,6 +50,7 @@ class ViT(nn.Module):
         self.encoder_gate_generator = None
         self._encoder_gate_hooks = []
         self._active_dynamic_gates = None
+        self._external_dynamic_gates = None
 
     def enable_head_gates(self, dynamic: bool = False, hidden_dim: int = 32) -> nn.Parameter:
         """Enable 1 head gate per attention head across all ViT blocks (12 x 12 = 144)."""
@@ -105,6 +106,7 @@ class ViT(nn.Module):
         self.encoder_head_gates = None
         self.encoder_gate_generator = None
         self._active_dynamic_gates = None
+        self._external_dynamic_gates = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.sam_encoder.patch_embed(x)
@@ -113,7 +115,9 @@ class ViT(nn.Module):
         x = self.sam_encoder.pos_drop(x)
         x = self.sam_encoder.patch_drop(x)
         x = self.sam_encoder.norm_pre(x)
-        if self.encoder_gate_generator is not None and self.encoder_head_gates is not None:
+        if self._external_dynamic_gates is not None:
+            self._active_dynamic_gates = self._external_dynamic_gates
+        elif self.encoder_gate_generator is not None and self.encoder_head_gates is not None:
             pooled = x.mean(dim=(1, 2))  # [B, C]
             delta = 0.5 * torch.tanh(self.encoder_gate_generator(pooled)).view(
                 x.shape[0], self.depth, -1

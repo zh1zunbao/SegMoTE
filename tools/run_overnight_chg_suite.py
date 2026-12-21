@@ -495,7 +495,7 @@ def train_chg_config(
     rng = random.Random(seed)
     torch.manual_seed(seed)
 
-    use_cached = not encoder_gates
+    use_cached = (not encoder_gates) and ("img_emb" in train_samples[0])
     best_val = -1.0
     best_state = snapshot_trainable(named)
     best_epoch = 0
@@ -521,6 +521,10 @@ def train_chg_config(
             if use_cached:
                 img_emb = torch.stack([s["img_emb"] for s in batch]).to(device)
                 interm = torch.stack([s["interm"] for s in batch]).to(device)
+            elif not encoder_gates:
+                imgs = normalize_batch(torch.stack([s["img_u8"] for s in batch]), device)
+                with torch.no_grad():
+                    img_emb, interm = model.image_forward(imgs)
             else:
                 imgs = normalize_batch(torch.stack([s["img_u8"] for s in batch]), device)
                 img_emb, interm = model.image_forward(imgs)
