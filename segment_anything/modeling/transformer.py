@@ -113,6 +113,7 @@ class TwoWayTransformer(nn.Module):
         - 'post_router_24': layers[0,1].cross_attn_image_to_token + final_attn_token_to_image (24 heads)
         - 'decoder_all_56': all 7 attention modules in TwoWayTransformer (56 heads)
         - 'per_expert_96': per-expert (4x8) head gates on L0.t2i, L1.t2i, final.t2i (96 params)
+        - 'decoder_all_pe_128': all 7 attention modules with shared 8 on self/i2t and per-expert 4x8 on t2i (32 + 96 = 128 params)
         - 'post_per_expert_40': L1.i2t (8 shared) + final.t2i (4x8 per-expert) (40 params, strictly post-router)
         """
         per_expert_flags = []
@@ -138,6 +139,17 @@ class TwoWayTransformer(nn.Module):
         elif scope == "per_expert_96":
             modules = [layer.cross_attn_token_to_image for layer in self.layers] + [self.final_attn_token_to_image]
             per_expert_flags = [True, True, True]
+        elif scope == "decoder_all_pe_128":
+            modules = []
+            for layer in self.layers:
+                modules.extend([
+                    layer.self_attn,
+                    layer.cross_attn_token_to_image,
+                    layer.cross_attn_image_to_token,
+                ])
+                per_expert_flags.extend([False, True, False])
+            modules.append(self.final_attn_token_to_image)
+            per_expert_flags.append(True)
         elif scope == "post_per_expert_40":
             modules = [self.layers[-1].cross_attn_image_to_token, self.final_attn_token_to_image]
             per_expert_flags = [False, True]
